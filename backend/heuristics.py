@@ -2,7 +2,8 @@ import ipaddress
 import tldextract
 import Levenshtein
 from urllib.parse import urlparse
-from datetime import datetime
+from datetime import datetime, timezone
+from functools import lru_cache
 import whois
 
 CHEAP_EXTENSIONS = {
@@ -41,40 +42,50 @@ FREE_HOSTING_SUFFIXES = {
     "carrd.co", "typedream.app", "framer.ai", "gitbook.io", "backblazeb2.com"
 }
 def live_database_check(test_url: str, live_db_set: set, current_score: int):
-    """0(1) Memory lookup for known threats"""
-    clean_target = test_url.strip()
+    """O(1) Memory lookup for known threats"""
+    clean_target = test_url.strip().lower().rstrip("/")
     if live_db_set and clean_target in live_db_set:
         return current_score + 100, "URL explicitly found in live threat intelligence database"
     return current_score, None
 
+@lru_cache(maxsize=500)
+def _get_domain_age_days(registered_domain: str) -> int | None:
+    try:
+        domain_info = whois.whois(registered_domain)
+        creation_date = domain_info.creation_date
+
+        if isinstance(creation_date, list):
+            creation_date = creation_date[0]
+
+        if not isinstance(creation_date, datetime):
+            return None
+
+        if creation_date.tzinfo is None:
+            creation_date = creation_date.replace(tzinfo=timezone.utc)
+        else:
+            creation_date = creation_date.astimezone(timezone.utc)
+
+        return (datetime.now(timezone.utc) - creation_date).days
+    except Exception:
+        return None
+
 def domain_age_check(extracted_url, current_score: int):
-    domain = extracted_url.domain
+    domain = extracted_url.registered_domain
 
     if not domain:
         return current_score,None
 
-    try:
-        domain_info = whois.whois(domain)
-        creation_date = domain_info.creation_date
+    age_days = _get_domain_age_days(domain.lower())
+    if age_days is None:
+        return current_score, None
 
-        if not creation_date:
-            return current_score, None
-
-        if isinstance(creation_date, list):
-            creation_date=creation_date[0]
-
-        age_days = (datetime.now() - creation_date).days
-
-        if age_days < 30:
-
-            for brand in HIGH_VALUE_TARGETS:
-                if brand in domain.lower():
-                    return current_score+85, f"Suspiciously new domain ({age_days} days old mimicking brand: {brand})"
-            return current_score+15, f"Domain is very new ({age_days} days old)"
-    except Exception:
-        return current_score+20, "Domain details are hidden or unreachable"
-
-    return current_score,None
+    if age_days < 30:
+        core_name = extracted_url.domain.lower()
+        for brand in HIGH_VALUE_TARGETS:
+            if brand in core_name:
+                return current_score + 85, f"Suspiciously new domain ({age_days} days old mimicking brand: {brand})"
+        return current_score + 15, f"Domain is very new ({age_days} days old)"
+    return current_score, None
 
 def brand_in_domain_check(extracted_url, current_score: int):
     domain = extracted_url.domain.lower()
